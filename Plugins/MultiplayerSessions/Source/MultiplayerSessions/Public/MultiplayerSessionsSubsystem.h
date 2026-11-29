@@ -42,7 +42,24 @@ public:
 	void FindSessions(int32 MaxSearchResults);
 	void JoinSession(const FOnlineSessionSearchResult& SessionResult);
 	void DestroySession();
+	UFUNCTION(BlueprintCallable, Category="Multiplayer|Lifecycle")
 	void StartSession();
+	UFUNCTION(BlueprintCallable, Category="Multiplayer|Lifecycle")
+	void EndSession();
+	UFUNCTION(BlueprintCallable, Category="Multiplayer|Lifecycle")
+	void UpdateSession(bool bAllowJoinInProgress);
+	UFUNCTION(BlueprintCallable, Category="Multiplayer|Lifecycle")
+	void LeaveSession();
+	UFUNCTION(BlueprintCallable, Category="Multiplayer|Lifecycle")
+	void ReturnToMainMenu();
+	UFUNCTION(BlueprintPure, Category="Multiplayer|Lifecycle")
+	bool IsOperationPending() const;
+	UPROPERTY(BlueprintAssignable, Category="Multiplayer|Lifecycle")
+	FMultiplayerOnStartSessionComplete MultiplayerOnEndSessionComplete;
+	UPROPERTY(BlueprintAssignable, Category="Multiplayer|Lifecycle")
+	FMultiplayerOnStartSessionComplete MultiplayerOnUpdateSessionComplete;
+	UPROPERTY(BlueprintAssignable, Category="Multiplayer|Lifecycle")
+	FMultiplayerOnStartSessionComplete MultiplayerOnLeaveSessionComplete;
 
 	//
 	// Our own custom delegates for the Menu class to bind callbacks to
@@ -52,6 +69,7 @@ public:
 	FMultiplayerOnFindSessionsComplete MultiplayerOnFindSessionsComplete;
 	FMultiplayerOnJoinSessionComplete MultiplayerOnJoinSessionComplete;
 	FMultiplayerOnDestroySessionComplete MultiplayerOnDestroySessionComplete;
+	UPROPERTY(BlueprintAssignable, Category="Multiplayer|Lifecycle")
 	FMultiplayerOnStartSessionComplete MultiplayerOnStartSessionComplete;
 
 protected:
@@ -69,6 +87,14 @@ protected:
 
 private:
 
+	FDelegateHandle EndHandle, UpdateHandle;
+	bool bLeaving = false;
+	bool bRecoveryQueued = false;
+	bool bShuttingDown = false;
+	void OnEndComplete(FName Name, bool bSuccess);
+	void OnUpdateComplete(FName Name, bool bSuccess);
+	void QueueRecovery();
+	void FinishLeave(bool bSuccess);
 	FDelegateHandle NetworkDebugHandle;
 	FDelegateHandle TravelDebugHandle;
 	bool PrepareOperation(FUniqueNetIdRepl& UserId);

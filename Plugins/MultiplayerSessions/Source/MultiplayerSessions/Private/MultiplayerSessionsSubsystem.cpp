@@ -11,6 +11,9 @@
 #include "MultiplayerSessions.h"
 #include "Online/OnlineSessionNames.h"
 #include "OnlineSessionSettings.h"
+#include "Kismet/GameplayStatics.h"
+#include "GameMapsSettings.h"
+#include "Containers/Ticker.h"
 
 UMultiplayerSessionsSubsystem::UMultiplayerSessionsSubsystem():
 	CreateSessionCompleteDelegate(FOnCreateSessionCompleteDelegate::CreateUObject(this, &ThisClass::OnCreateSessionComplete)),
@@ -23,7 +26,7 @@ UMultiplayerSessionsSubsystem::UMultiplayerSessionsSubsystem():
 
 bool UMultiplayerSessionsSubsystem::PrepareOperation(FUniqueNetIdRepl& UserId)
 {
-    if (CreateSessionCompleteDelegateHandle.IsValid() || FindSessionsCompleteDelegateHandle.IsValid() || JoinSessionCompleteDelegateHandle.IsValid() || DestroySessionCompleteDelegateHandle.IsValid())
+    if (IsOperationPending())
     {
         MPDebug(FString::Printf(TEXT("Another session operation is pending")), true);
         return false;
@@ -128,11 +131,101 @@ void UMultiplayerSessionsSubsystem::DestroySession()
     if (!SessionInterface->DestroySession(NAME_GameSession) && DestroySessionCompleteDelegateHandle.IsValid()) OnDestroySessionComplete(NAME_GameSession, false);
 }
 
+bool UMultiplayerSessionsSubsystem::IsOperationPending() const
+{
+    return CreateSessionCompleteDelegateHandle.IsValid() || FindSessionsCompleteDelegateHandle.IsValid() || JoinSessionCompleteDelegateHandle.IsValid() || DestroySessionCompleteDelegateHandle.IsValid() || StartSessionCompleteDelegateHandle.IsValid() || EndHandle.IsValid() || UpdateHandle.IsValid();
+}
+
 void UMultiplayerSessionsSubsystem::StartSession()
 {
-    // Full start-session lifecycle is reserved for Phase 2.
-    MPDebug(FString::Printf(TEXT("StartSession is not implemented")), true);
-    MultiplayerOnStartSessionComplete.Broadcast(false);
+    FUniqueNetIdRepl Id;
+    if (!PrepareOperation(Id) || !GetWorld() || GetWorld()->GetNetMode() == NM_Client || !SessionInterface->GetNamedSession(NAME_GameSession)) { MultiplayerOnStartSessionComplete.Broadcast(false); return; }
+    StartSessionCompleteDelegateHandle = SessionInterface->AddOnStartSessionCompleteDelegate_Handle(StartSessionCompleteDelegate);
+    MPDebug(TEXT("[P2 START] Requested"));
+    if (!SessionInterface->StartSession(NAME_GameSession) && StartSessionCompleteDelegateHandle.IsValid()) OnStartSessionComplete(NAME_GameSession, false);
+}
+
+void UMultiplayerSessionsSubsystem::EndSession()
+{
+    FUniqueNetIdRepl Id;
+    if (!PrepareOperation(Id) || !GetWorld() || GetWorld()->GetNetMode() == NM_Client || !SessionInterface->GetNamedSession(NAME_GameSession)) { MultiplayerOnEndSessionComplete.Broadcast(false); return; }
+    EndHandle = SessionInterface->AddOnEndSessionCompleteDelegate_Handle(FOnEndSessionCompleteDelegate::CreateUObject(this, &ThisClass::OnEndComplete));
+    MPDebug(TEXT("[P2 END] Requested"));
+    if (!SessionInterface->EndSession(NAME_GameSession) && EndHandle.IsValid()) OnEndComplete(NAME_GameSession, false);
+}
+
+void UMultiplayerSessionsSubsystem::OnEndComplete(FName Name, bool bSuccess)
+{
+    if (Name != NAME_GameSession || !EndHandle.IsValid()) return;
+    SessionInterface->ClearOnEndSessionCompleteDelegate_Handle(EndHandle);
+    EndHandle.Reset();
+    MPDebug(FString::Printf(TEXT("[P2 END] Complete=%d"), bSuccess), !bSuccess);
+    MultiplayerOnEndSessionComplete.Broadcast(bSuccess);
+}
+
+void UMultiplayerSessionsSubsystem::UpdateSession(bool bAllowJoinInProgress)
+{
+    FUniqueNetIdRepl Id;
+    if (!PrepareOperation(Id) || !GetWorld() || GetWorld()->GetNetMode() == NM_Client || !SessionInterface->GetNamedSession(NAME_GameSession)) { MultiplayerOnUpdateSessionComplete.Broadcast(false); return; }
+    LastSessionSettings = MakeShared<FOnlineSessionSettings>(SessionInterface->GetNamedSession(NAME_GameSession)->SessionSettings);
+    LastSessionSettings->bAllowJoinInProgress = bAllowJoinInProgress;
+    UpdateHandle = SessionInterface->AddOnUpdateSessionCompleteDelegate_Handle(FOnUpdateSessionCompleteDelegate::CreateUObject(this, &ThisClass::OnUpdateComplete));
+    MPDebug(TEXT("[P2 UPDATE] Requested"));
+    if (!SessionInterface->UpdateSession(NAME_GameSession, *LastSessionSettings, true) && UpdateHandle.IsValid()) OnUpdateComplete(NAME_GameSession, false);
+}
+
+void UMultiplayerSessionsSubsystem::OnUpdateComplete(FName Name, bool bSuccess)
+{
+    if (Name != NAME_GameSession || !UpdateHandle.IsValid()) return;
+    SessionInterface->ClearOnUpdateSessionCompleteDelegate_Handle(UpdateHandle);
+    UpdateHandle.Reset();
+    MPDebug(FString::Printf(TEXT("[P2 UPDATE] Complete=%d"), bSuccess), !bSuccess);
+    MultiplayerOnUpdateSessionComplete.Broadcast(bSuccess);
+}
+
+void UMultiplayerSessionsSubsystem::LeaveSession()
+{
+    if (bLeaving || bShuttingDown) return;
+    if (IsOperationPending()) { MPDebug(TEXT("[P2 LEAVE] Operation pending"), true); MultiplayerOnLeaveSessionComplete.Broadcast(false); return; }
+    bLeaving = true;
+    bCreateSessionOnDestroy = false;
+    UWorld* World = GetWorld();
+    IOnlineSubsystem* OSS = World ? Online::GetSubsystem(World) : nullptr;
+    if (OSS) SessionInterface = OSS->GetSessionInterface();
+    MPDebug(TEXT("[P2 LEAVE] Requested"));
+    if (!SessionInterface.IsValid()) { FinishLeave(false); return; }
+    if (!SessionInterface->GetNamedSession(NAME_GameSession)) { FinishLeave(true); return; }
+    DestroySessionCompleteDelegateHandle = SessionInterface->AddOnDestroySessionCompleteDelegate_Handle(DestroySessionCompleteDelegate);
+    if (!SessionInterface->DestroySession(NAME_GameSession) && DestroySessionCompleteDelegateHandle.IsValid()) OnDestroySessionComplete(NAME_GameSession, false);
+}
+
+void UMultiplayerSessionsSubsystem::ReturnToMainMenu()
+{
+    LeaveSession();
+}
+
+void UMultiplayerSessionsSubsystem::FinishLeave(bool bSuccess)
+{
+    bLeaving = false;
+    MPDebug(FString::Printf(TEXT("[P2 LEAVE] Cleanup=%d; returning to default map"), bSuccess), !bSuccess);
+    if (UWorld* World = GetWorld()) UGameplayStatics::OpenLevel(World, FName(*UGameMapsSettings::GetGameDefaultMap()), true);
+    MultiplayerOnLeaveSessionComplete.Broadcast(bSuccess);
+}
+
+void UMultiplayerSessionsSubsystem::QueueRecovery()
+{
+    if (bRecoveryQueued || bLeaving || bShuttingDown) return;
+    bRecoveryQueued = true;
+    TWeakObjectPtr<UMultiplayerSessionsSubsystem> WeakThis(this);
+    FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([WeakThis](float)
+    {
+        auto* Self = WeakThis.Get();
+        if (!Self || Self->bShuttingDown) return false;
+        if (Self->IsOperationPending()) return true;
+        Self->bRecoveryQueued = false;
+        Self->LeaveSession();
+        return false;
+    }), 0.25f);
 }
 
 void UMultiplayerSessionsSubsystem::OnCreateSessionComplete(FName SessionName, bool bWasSuccessful)
@@ -172,6 +265,7 @@ void UMultiplayerSessionsSubsystem::OnDestroySessionComplete(FName SessionName, 
     bCreateSessionOnDestroy = false;
     MPDebug(FString::Printf(TEXT("DestroySession complete: %d"), bWasSuccessful), false);
     MultiplayerOnDestroySessionComplete.Broadcast(bWasSuccessful);
+    if (bLeaving) { FinishLeave(bWasSuccessful); return; }
     if (bRecreate)
     {
         if (bWasSuccessful) CreateSession(LastNumPublicConnections, LastMatchType);
@@ -181,9 +275,10 @@ void UMultiplayerSessionsSubsystem::OnDestroySessionComplete(FName SessionName, 
 
 void UMultiplayerSessionsSubsystem::OnStartSessionComplete(FName SessionName, bool bWasSuccessful)
 {
-    if (SessionName != NAME_GameSession) return;
+    if (SessionName != NAME_GameSession || !StartSessionCompleteDelegateHandle.IsValid()) return;
     if (SessionInterface) SessionInterface->ClearOnStartSessionCompleteDelegate_Handle(StartSessionCompleteDelegateHandle);
     StartSessionCompleteDelegateHandle.Reset();
+    MPDebug(FString::Printf(TEXT("[P2 START] Complete=%d"), bWasSuccessful), !bWasSuccessful);
     MultiplayerOnStartSessionComplete.Broadcast(bWasSuccessful);
 }
 
@@ -202,17 +297,18 @@ void UMultiplayerSessionsSubsystem::Initialize(FSubsystemCollectionBase& Collect
     {
         NetworkDebugHandle = GEngine->OnNetworkFailure().AddWeakLambda(this, [this](UWorld* World, UNetDriver* Driver, ENetworkFailure::Type Failure, const FString& Error)
         {
-            if (World == GetWorld()) MPDebug(FString::Printf(TEXT("[NETWORK FAIL] type=%d driver=%s error=%s"), static_cast<int32>(Failure), *GetNameSafe(Driver), *Error), true);
+            if (World && World == GetWorld()) { MPDebug(FString::Printf(TEXT("[NETWORK FAIL] type=%d driver=%s error=%s"), static_cast<int32>(Failure), *GetNameSafe(Driver), *Error), true); QueueRecovery(); }
         });
         TravelDebugHandle = GEngine->OnTravelFailure().AddWeakLambda(this, [this](UWorld* World, ETravelFailure::Type Failure, const FString& Error)
         {
-            if (World == GetWorld()) MPDebug(FString::Printf(TEXT("[TRAVEL FAIL] type=%d error=%s"), static_cast<int32>(Failure), *Error), true);
+            if (World && World == GetWorld()) { MPDebug(FString::Printf(TEXT("[TRAVEL FAIL] type=%d error=%s"), static_cast<int32>(Failure), *Error), true); QueueRecovery(); }
         });
     }
 }
 
 void UMultiplayerSessionsSubsystem::Deinitialize()
 {
+    bShuttingDown = true;
     if (GEngine)
     {
         GEngine->OnNetworkFailure().Remove(NetworkDebugHandle);
@@ -225,6 +321,8 @@ void UMultiplayerSessionsSubsystem::Deinitialize()
         if (JoinSessionCompleteDelegateHandle.IsValid()) SessionInterface->ClearOnJoinSessionCompleteDelegate_Handle(JoinSessionCompleteDelegateHandle);
         if (DestroySessionCompleteDelegateHandle.IsValid()) SessionInterface->ClearOnDestroySessionCompleteDelegate_Handle(DestroySessionCompleteDelegateHandle);
         if (StartSessionCompleteDelegateHandle.IsValid()) SessionInterface->ClearOnStartSessionCompleteDelegate_Handle(StartSessionCompleteDelegateHandle);
+        if (EndHandle.IsValid()) SessionInterface->ClearOnEndSessionCompleteDelegate_Handle(EndHandle);
+        if (UpdateHandle.IsValid()) SessionInterface->ClearOnUpdateSessionCompleteDelegate_Handle(UpdateHandle);
     }
     CreateSessionCompleteDelegateHandle.Reset();
     FindSessionsCompleteDelegateHandle.Reset();

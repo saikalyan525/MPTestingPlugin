@@ -6,6 +6,6 @@ public class MultiplayerSessions : ModuleRules
     {
         PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "OnlineSubsystem", "UMG" });
-        PrivateDependencyModuleNames.AddRange(new string[] { "OnlineSubsystemSteam", "OnlineSubsystemUtils", "Slate", "SlateCore" });
+        PrivateDependencyModuleNames.AddRange(new string[] { "OnlineSubsystemSteam", "OnlineSubsystemUtils", "EngineSettings", "Slate", "SlateCore" });
     }
 }
